@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"strings"
+	"sync"
 
 	"emperror.dev/errors"
 	"github.com/disaster37/operator-sdk-extra/v3/pkg/helper"
@@ -206,6 +207,85 @@ func (h *objectMultiPhaseDiff[Src, Dst]) GetObjectsToApply() []Dst {
 	return helper.ToSliceOfObject[Src, Dst](h.in.GetObjectsToApply())
 }
 
+// ObjectKey identifies an object for drift checking and diff metrics.
+type ObjectKey struct {
+	Namespace string
+	Name      string
+}
+
+func objectKeyOf(o client.Object) ObjectKey {
+	return ObjectKey{Namespace: o.GetNamespace(), Name: o.GetName()}
+}
+
+// DriftChecker decides whether a real SSA dry-run must be forced for an object key
+// even when the local pre-filter reports no drift. Implementations typically force
+// a real dry-run every Nth call per key to catch server-side drift that a local
+// comparison cannot see (mutating admission webhooks, server-side defaulting).
+type DriftChecker interface {
+	// ForceDryRun returns true when a real dry-run apply must be performed for key
+	// instead of relying on the local pre-filter.
+	ForceDryRun(key ObjectKey) bool
+}
+
+// CountingDriftChecker forces a real dry-run every interval-th call per object key.
+// interval <= 1 (including 0) forces a dry-run on every call, i.e. it disables the
+// pre-filter and reproduces the legacy behavior. Safe for concurrent use.
+type CountingDriftChecker struct {
+	mu       sync.Mutex
+	interval uint64
+	counts   map[ObjectKey]uint64
+}
+
+// NewCountingDriftChecker creates a CountingDriftChecker forcing a real dry-run
+// every interval-th call per object key. An interval below 1 is clamped to 1.
+func NewCountingDriftChecker(interval uint64) *CountingDriftChecker {
+	if interval < 1 {
+		interval = 1
+	}
+	return &CountingDriftChecker{
+		interval: interval,
+		counts:   make(map[ObjectKey]uint64),
+	}
+}
+
+// ForceDryRun implements DriftChecker.
+func (d *CountingDriftChecker) ForceDryRun(key ObjectKey) bool {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	d.counts[key]++
+	return d.counts[key]%d.interval == 0
+}
+
+// DiffMetrics receives observability callbacks during object classification.
+type DiffMetrics interface {
+	// DryRunSkipped is called when the local pre-filter found no drift and the
+	// SSA dry-run API call was skipped for key.
+	DryRunSkipped(key ObjectKey)
+	// DryRunPerformed is called when a real SSA dry-run PATCH succeeded for key.
+	DryRunPerformed(key ObjectKey)
+}
+
+// NopDiffMetrics is a no-op DiffMetrics implementation.
+type NopDiffMetrics struct{}
+
+// DryRunSkipped implements DiffMetrics and does nothing.
+func (NopDiffMetrics) DryRunSkipped(ObjectKey) {}
+
+// DryRunPerformed implements DiffMetrics and does nothing.
+func (NopDiffMetrics) DryRunPerformed(ObjectKey) {}
+
+// ClassifyObjectsOptions configures the optional drift pre-filter used by
+// ClassifyObjectsWithOptions. The zero value reproduces the legacy behavior
+// (a dry-run PATCH per expected object, no local pre-filter).
+type ClassifyObjectsOptions struct {
+	// DriftChecker, when non-nil and dryRun is true, enables the local pre-filter:
+	// objects whose normalized local comparison shows no change skip the dry-run
+	// API call entirely, unless DriftChecker forces a real dry-run for the key.
+	DriftChecker DriftChecker
+	// Metrics, when non-nil, receives dry-run skip/perform callbacks.
+	Metrics DiffMetrics
+}
+
 // ClassifyObjects compares expected and current objects, classifying them into
 // create, update, and orphan (delete) lists. When dryRun is enabled, SSA dry-run
 // is used to detect actual changes; unchanged objects are silently skipped.
@@ -213,6 +293,9 @@ func (h *objectMultiPhaseDiff[Src, Dst]) GetObjectsToApply() []Dst {
 // The algorithm is all-or-nothing: if any dry-run or diff computation fails,
 // all preceding results are discarded and the error is returned. This prevents
 // partial diffs that would cause misapplied resources.
+//
+// It is the legacy behavior: a dry-run PATCH is performed for every matched object.
+// Use ClassifyObjectsWithOptions to enable the local drift pre-filter.
 func ClassifyObjects[T client.Object](
 	ctx context.Context,
 	c client.Client,
@@ -220,6 +303,26 @@ func ClassifyObjects[T client.Object](
 	currentObjects []T,
 	fieldManager string,
 	dryRun bool,
+) (creates []T, updates []T, deletes []T, diffStrs []string, err error) {
+	return ClassifyObjectsWithOptions(ctx, c, expectedObjects, currentObjects, fieldManager, dryRun, ClassifyObjectsOptions{})
+}
+
+// ClassifyObjectsWithOptions is ClassifyObjects with optional drift pre-filtering.
+//
+// When opts.DriftChecker is set and dryRun is true, the locally-normalized
+// comparison of expected vs current is used first: when it shows no change the SSA
+// dry-run API call is skipped, unless opts.DriftChecker forces a real dry-run for the
+// object key (typically every Nth call, to catch server-side drift that a local
+// comparison cannot see). When the local pre-filter shows a change, the real dry-run
+// still runs, so the human-readable diff strings are the same as with ClassifyObjects.
+func ClassifyObjectsWithOptions[T client.Object](
+	ctx context.Context,
+	c client.Client,
+	expectedObjects []T,
+	currentObjects []T,
+	fieldManager string,
+	dryRun bool,
+	opts ClassifyObjectsOptions,
 ) (creates []T, updates []T, deletes []T, diffStrs []string, err error) {
 	// Build a set of current object names for orphan detection.
 	// Items are removed from this set as they are matched against expected objects;
@@ -245,9 +348,29 @@ func ClassifyObjects[T client.Object](
 			continue
 		}
 
+		// Local drift pre-filter: when the locally normalized comparison shows no
+		// change, skip the dry-run API call, unless the drift checker forces a real
+		// dry-run for this key.
+		key := objectKeyOf(expected)
+		if opts.DriftChecker != nil && !opts.DriftChecker.ForceDryRun(key) {
+			localChanged, _, lErr := ssadiff.IsLocalDiff(expected, current)
+			if lErr != nil {
+				return nil, nil, nil, nil, errors.Wrapf(lErr, "Error when computing local diff for object '%s'", expected.GetName())
+			}
+			if !localChanged {
+				if opts.Metrics != nil {
+					opts.Metrics.DryRunSkipped(key)
+				}
+				continue
+			}
+		}
+
 		predicted, dryErr := ssadiff.DryRunApply(ctx, c, expected, fieldManager)
 		if dryErr != nil {
 			return nil, nil, nil, nil, errors.Wrapf(dryErr, "Error when dry-run apply object '%s'", expected.GetName())
+		}
+		if opts.Metrics != nil {
+			opts.Metrics.DryRunPerformed(key)
 		}
 
 		changed, human, dErr := ssadiff.IsObjectDiff(current, predicted)

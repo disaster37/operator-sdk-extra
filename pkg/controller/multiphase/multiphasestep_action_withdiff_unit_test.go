@@ -199,3 +199,86 @@ func TestObjectMultiPhaseStepReconcilerAction_SimpleDoesNotImplementOnDiff(t *te
 		assert.False(t, ok)
 	})
 }
+
+func TestNewMultiPhaseStepReconcilerActionWithDiffWithOptions(t *testing.T) {
+	scheme := runtime.NewScheme()
+	require.NoError(t, clientgoscheme.AddToScheme(scheme))
+
+	current := &corev1.ConfigMap{
+		TypeMeta: metav1.TypeMeta{
+			APIVersion: "v1",
+			Kind:       "ConfigMap",
+		},
+		ObjectMeta: metav1.ObjectMeta{
+			Name:      "test",
+			Namespace: "default",
+		},
+		Data: map[string]string{"foo": "bar"},
+	}
+	expected := current.DeepCopy()
+
+	c := &recordingClient{
+		Client: fake.NewClientBuilder().WithScheme(scheme).WithObjects(current).Build(),
+	}
+	recorder := record.NewFakeRecorder(10)
+	metrics := &recordingDiffMetrics{}
+
+	action := NewMultiPhaseStepReconcilerActionWithDiff[*mockMultiPhaseObject, *corev1.ConfigMap](
+		c,
+		"test-phase",
+		"Ready",
+		recorder,
+		"test-controller",
+		WithDriftChecker(NewCountingDriftChecker(2)),
+		WithDiffMetrics(metrics),
+	)
+
+	read := NewMultiPhaseRead[*corev1.ConfigMap]()
+	read.AddExpectedObject(expected)
+	read.AddCurrentObject(current)
+
+	logger := logrus.NewEntry(logrus.New())
+	o := &mockMultiPhaseObject{name: "parent", namespace: "test-ns"}
+
+	// First call: the local pre-filter detects no drift, no API call is made.
+	diff, res, err := action.Diff(context.Background(), o, read, map[string]any{}, logger)
+	require.NoError(t, err)
+	assert.Equal(t, reconcile.Result{}, res)
+	assert.False(t, diff.NeedUpdate())
+	assert.False(t, diff.NeedCreate())
+	assert.False(t, diff.NeedDelete())
+	assert.Equal(t, 0, c.dryRunCount())
+	require.Len(t, metrics.skipped, 1)
+	assert.Empty(t, metrics.performed)
+
+	// Second call: the drift checker forces a real dry-run.
+	diff, _, err = action.Diff(context.Background(), o, read, map[string]any{}, logger)
+	require.NoError(t, err)
+	assert.False(t, diff.NeedUpdate())
+	assert.Equal(t, 1, c.dryRunCount())
+	assert.Len(t, metrics.skipped, 1)
+	require.Len(t, metrics.performed, 1)
+}
+
+func TestNewMultiPhaseStepReconcilerActionAcceptsOptions(t *testing.T) {
+	scheme := runtime.NewScheme()
+	require.NoError(t, clientgoscheme.AddToScheme(scheme))
+
+	fakeClient := fake.NewClientBuilder().WithScheme(scheme).Build()
+	recorder := record.NewFakeRecorder(10)
+	driftChecker := NewCountingDriftChecker(2)
+	metrics := &recordingDiffMetrics{}
+
+	action := NewMultiPhaseStepReconcilerAction[*mockMultiPhaseObject, *corev1.ConfigMap](
+		fakeClient,
+		"test-phase",
+		"Ready",
+		recorder,
+		"test-controller",
+		WithDriftChecker(driftChecker),
+		WithDiffMetrics(metrics),
+	).(*DefaultMultiPhaseStepReconcilerAction[*mockMultiPhaseObject, *corev1.ConfigMap])
+
+	assert.Equal(t, driftChecker, action.classifyOpts.DriftChecker)
+	assert.Equal(t, metrics, action.classifyOpts.Metrics)
+}

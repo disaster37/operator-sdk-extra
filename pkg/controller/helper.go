@@ -51,6 +51,22 @@ const (
 	// field stored in CRD status. Stored in etcd, so kept short to avoid document
 	// bloat across repeated failing reconcile loops.
 	MaxStatusMessage = 1024
+
+	// DefaultRateLimiterBaseDelay is the default base delay of the per-item
+	// exponential backoff used by DefaultControllerRateLimiter.
+	DefaultRateLimiterBaseDelay = 1 * time.Second
+
+	// DefaultRateLimiterMaxDelay is the default max delay of the per-item
+	// exponential backoff used by DefaultControllerRateLimiter.
+	DefaultRateLimiterMaxDelay = 1000 * time.Second
+
+	// DefaultRateLimiterQPS is the default overall token-bucket rate
+	// (queries per second) used by DefaultControllerRateLimiter.
+	DefaultRateLimiterQPS = 10.0
+
+	// DefaultRateLimiterBurst is the default overall token-bucket burst used by
+	// DefaultControllerRateLimiter.
+	DefaultRateLimiterBurst = 100
 )
 
 // UserFacingError returns a short, human-useful error message from an error chain.
@@ -111,12 +127,25 @@ func MustInjectTypeMeta(src, dst client.Object) {
 	mustGetField(dst, "TypeMeta").Set(mustGetField(src, "TypeMeta"))
 }
 
+// NewControllerRateLimiter returns a rate limiter combining a per-item exponential
+// backoff (baseDelay doubling per failure, capped at maxDelay) with an overall
+// token bucket (qps, burst), so it never bursts the kube-apiserver.
+//
+// Use DefaultControllerRateLimiter for the historical defaults.
+//
+// No validation is performed, matching the thin composition of the underlying
+// client-go limiters: baseDelay <= 0 disables the backoff growth, maxDelay caps it,
+// and qps <= 0 means the token bucket never refills (only burst is allowed).
+func NewControllerRateLimiter[T comparable](baseDelay, maxDelay time.Duration, qps float64, burst int) workqueue.TypedRateLimiter[T] {
+	return workqueue.NewTypedMaxOfRateLimiter(
+		workqueue.NewTypedItemExponentialFailureRateLimiter[T](baseDelay, maxDelay),
+		&workqueue.TypedBucketRateLimiter[T]{Limiter: rate.NewLimiter(rate.Limit(qps), burst)},
+	)
+}
+
 // DefaultControllerRateLimiter set rate limiter that is lower agressive than the default
 func DefaultControllerRateLimiter[T comparable]() workqueue.TypedRateLimiter[T] {
-	return workqueue.NewTypedMaxOfRateLimiter(
-		workqueue.NewTypedItemExponentialFailureRateLimiter[T](1*time.Second, 1000*time.Second),
-		&workqueue.TypedBucketRateLimiter[T]{Limiter: rate.NewLimiter(rate.Limit(10), 100)},
-	)
+	return NewControllerRateLimiter[T](DefaultRateLimiterBaseDelay, DefaultRateLimiterMaxDelay, DefaultRateLimiterQPS, DefaultRateLimiterBurst)
 }
 
 // EnsureNetworkPolicyForWebhook permit to create / update NetworkPolicy for webhook.
@@ -212,10 +241,52 @@ func GetObjectFromReconciler(ctx context.Context, c client.Client, req reconcile
 	return true, nil
 }
 
+// StatusUpdateMetrics is the observability hook for DeferStatusUpdate.
+type StatusUpdateMetrics interface {
+	// StatusUpdateSkipped is called when the deferred check detects no status change
+	// (no API write performed).
+	StatusUpdateSkipped()
+	// StatusUpdatePerformed is called when a status update is actually sent to the
+	// API server (after a successful Status().Update).
+	StatusUpdatePerformed()
+}
+
+// NopStatusUpdateMetrics is a no-op StatusUpdateMetrics implementation.
+type NopStatusUpdateMetrics struct{}
+
+// StatusUpdateSkipped implements StatusUpdateMetrics and does nothing.
+func (NopStatusUpdateMetrics) StatusUpdateSkipped() {}
+
+// StatusUpdatePerformed implements StatusUpdateMetrics and does nothing.
+func (NopStatusUpdateMetrics) StatusUpdatePerformed() {}
+
+// StatusUpdateOption configures DeferStatusUpdate.
+type StatusUpdateOption func(*statusUpdateConfig)
+
+type statusUpdateConfig struct {
+	metrics StatusUpdateMetrics
+}
+
+// WithStatusUpdateMetrics registers a callback fired when the deferred status check
+// writes the status (StatusUpdatePerformed) or skips it (StatusUpdateSkipped).
+func WithStatusUpdateMetrics(m StatusUpdateMetrics) StatusUpdateOption {
+	return func(cfg *statusUpdateConfig) {
+		cfg.metrics = m
+	}
+}
+
 // DeferStatusUpdate snapshots the current object status and returns a deferred
 // function that updates the status on the API server if it changed.
 // It returns a no-op function when the object has no status.
-func DeferStatusUpdate(ctx context.Context, c client.Client, o client.Object, logger *logrus.Entry) (deferred func() error, err error) {
+//
+// StatusUpdatePerformed is fired only after a successful write: on error the error
+// is returned and no metric fires.
+func DeferStatusUpdate(ctx context.Context, c client.Client, o client.Object, logger *logrus.Entry, opts ...StatusUpdateOption) (deferred func() error, err error) {
+	cfg := statusUpdateConfig{}
+	for _, opt := range opts {
+		opt(&cfg)
+	}
+
 	if GetObjectStatus(o) == nil {
 		return func() error { return nil }, nil
 	}
@@ -234,6 +305,11 @@ func DeferStatusUpdate(ctx context.Context, c client.Client, o client.Object, lo
 				return err
 			}
 			logger.Debug("Update status successfully")
+			if cfg.metrics != nil {
+				cfg.metrics.StatusUpdatePerformed()
+			}
+		} else if cfg.metrics != nil {
+			cfg.metrics.StatusUpdateSkipped()
 		}
 		return nil
 	}, nil

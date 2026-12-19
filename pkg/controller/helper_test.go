@@ -4,11 +4,13 @@ import (
 	"errors"
 	"strings"
 	"testing"
+	"time"
 
 	emperrors "emperror.dev/errors"
 	"github.com/stretchr/testify/assert"
 	corev1 "k8s.io/api/core/v1"
 	v1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/types"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/reconcile"
 )
@@ -114,6 +116,48 @@ func TestMustInjectTypeMeta(t *testing.T) {
 func TestDefaultControllerRateLimiter(t *testing.T) {
 	rateLimiter := DefaultControllerRateLimiter[reconcile.Request]()
 	assert.NotNil(t, rateLimiter)
+}
+
+func TestRateLimiterDefaultConstants(t *testing.T) {
+	assert.Equal(t, time.Second, DefaultRateLimiterBaseDelay)
+	assert.Equal(t, 1000*time.Second, DefaultRateLimiterMaxDelay)
+	assert.Equal(t, 10.0, DefaultRateLimiterQPS)
+	assert.Equal(t, 100, DefaultRateLimiterBurst)
+}
+
+func TestNewControllerRateLimiter(t *testing.T) {
+	req := reconcile.Request{NamespacedName: types.NamespacedName{Namespace: "default", Name: "test"}}
+
+	t.Run("exponential backoff grows then caps", func(t *testing.T) {
+		// Huge qps so the token bucket never interferes with the measured delays.
+		limiter := NewControllerRateLimiter[reconcile.Request](time.Millisecond, 5*time.Millisecond, 1e9, 1000)
+
+		assert.GreaterOrEqual(t, limiter.When(req), 1*time.Millisecond)
+		assert.GreaterOrEqual(t, limiter.When(req), 2*time.Millisecond)
+
+		// Exhaust the growth: 1ms doubling on each failure, capped at maxDelay.
+		for i := 0; i < 28; i++ {
+			limiter.When(req)
+		}
+
+		delay := limiter.When(req)
+		assert.GreaterOrEqual(t, delay, 5*time.Millisecond)
+		assert.Less(t, delay, 6*time.Millisecond)
+	})
+
+	t.Run("forget resets the backoff", func(t *testing.T) {
+		limiter := NewControllerRateLimiter[reconcile.Request](time.Millisecond, 5*time.Millisecond, 1e9, 1000)
+
+		limiter.When(req)
+		limiter.When(req)
+		assert.Equal(t, 2, limiter.NumRequeues(req))
+
+		limiter.Forget(req)
+		assert.Equal(t, 0, limiter.NumRequeues(req))
+
+		assert.GreaterOrEqual(t, limiter.When(req), 1*time.Millisecond)
+		assert.Equal(t, 1, limiter.NumRequeues(req))
+	})
 }
 
 func TestUserFacingError(t *testing.T) {

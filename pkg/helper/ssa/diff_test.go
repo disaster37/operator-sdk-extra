@@ -213,6 +213,53 @@ func TestIsObjectDiff_PredictedHasNoiseFields(t *testing.T) {
 	assert.False(t, changed, "predicted with server-populated noise fields should still compare equal")
 }
 
+func TestIsObjectDiff_DoesNotMutateCurrent(t *testing.T) {
+	// For *unstructured.Unstructured inputs the converter returns the underlying
+	// map: normalization must not strip fields from the caller's object.
+	current := &unstructured.Unstructured{Object: map[string]interface{}{
+		"apiVersion": "v1",
+		"kind":       "ConfigMap",
+		"metadata": map[string]interface{}{
+			"name":            "test",
+			"namespace":       "default",
+			"resourceVersion": "12345",
+			"generation":      int64(3),
+			"uid":             "abc-def",
+			"managedFields": []interface{}{
+				map[string]interface{}{"manager": "some-operator"},
+			},
+		},
+		"data": map[string]interface{}{"key": "val"},
+	}}
+	before := current.DeepCopy()
+
+	predicted := &unstructured.Unstructured{Object: map[string]interface{}{
+		"apiVersion": "v1",
+		"kind":       "ConfigMap",
+		"metadata": map[string]interface{}{
+			"name":      "test",
+			"namespace": "default",
+		},
+		"data": map[string]interface{}{"key": "val"},
+	}}
+
+	changed, _, err := IsObjectDiff(current, predicted)
+	require.NoError(t, err)
+	assert.False(t, changed)
+
+	assert.Equal(t, before, current, "the caller's current object must stay untouched")
+}
+
+func TestIsObjectDiff_ConversionError(t *testing.T) {
+	// A current object that cannot be converted to unstructured fails the diff.
+	predicted := testUnstructured(newLocalDiffConfigMap())
+
+	changed, human, err := IsObjectDiff(&localDiffBadObject{}, predicted)
+	require.Error(t, err)
+	assert.False(t, changed)
+	assert.Empty(t, human)
+}
+
 func TestDryRunApply(t *testing.T) {
 	scheme := runtime.NewScheme()
 	require.NoError(t, clientgoscheme.AddToScheme(scheme))
@@ -307,4 +354,136 @@ func TestDryRunApply_DoesNotMutateOriginal(t *testing.T) {
 	assert.Equal(t, int64(5), cm.Generation)
 	assert.Equal(t, "original-uid", string(cm.UID))
 	assert.Equal(t, "val", cm.Data["key"])
+}
+
+// localDiffBadObject is a client.Object that cannot be converted to unstructured.
+type localDiffBadObject struct {
+	metav1.TypeMeta
+	metav1.ObjectMeta
+	C chan int
+}
+
+func (o *localDiffBadObject) DeepCopyObject() runtime.Object {
+	out := *o
+	return &out
+}
+
+func newLocalDiffConfigMap() *corev1.ConfigMap {
+	return &corev1.ConfigMap{
+		TypeMeta: metav1.TypeMeta{
+			APIVersion: "v1",
+			Kind:       "ConfigMap",
+		},
+		ObjectMeta: metav1.ObjectMeta{
+			Name:      "test",
+			Namespace: "default",
+		},
+		Data: map[string]string{
+			"key": "value",
+		},
+	}
+}
+
+func TestIsLocalDiff(t *testing.T) {
+	t.Run("identical objects report no change", func(t *testing.T) {
+		expected := newLocalDiffConfigMap()
+		current := expected.DeepCopy()
+
+		changed, human, err := IsLocalDiff(expected, current)
+		require.NoError(t, err)
+		assert.False(t, changed)
+		assert.Empty(t, human)
+	})
+
+	t.Run("type meta is ignored", func(t *testing.T) {
+		expected := newLocalDiffConfigMap()
+		current := expected.DeepCopy()
+		current.TypeMeta = metav1.TypeMeta{}
+
+		changed, human, err := IsLocalDiff(expected, current)
+		require.NoError(t, err)
+		assert.False(t, changed)
+		assert.Empty(t, human)
+	})
+
+	t.Run("changed data reports a change with a human diff", func(t *testing.T) {
+		expected := newLocalDiffConfigMap()
+		current := expected.DeepCopy()
+		current.Data["key"] = "different"
+
+		changed, human, err := IsLocalDiff(expected, current)
+		require.NoError(t, err)
+		assert.True(t, changed)
+		assert.NotEmpty(t, human)
+		assert.Contains(t, human, "key")
+		assert.Contains(t, human, "different")
+	})
+
+	t.Run("noise fields and last applied annotation are ignored", func(t *testing.T) {
+		expected := newLocalDiffConfigMap()
+		current := expected.DeepCopy()
+		current.ResourceVersion = "99999"
+		current.Generation = 5
+		current.UID = "some-uid"
+		current.CreationTimestamp = metav1.Now()
+		current.Annotations = map[string]string{lastAppliedConfigAnnotation: "config1"}
+
+		changed, _, err := IsLocalDiff(expected, current)
+		require.NoError(t, err)
+		assert.False(t, changed)
+	})
+
+	t.Run("inputs are not mutated", func(t *testing.T) {
+		expected := newLocalDiffConfigMap()
+		current := expected.DeepCopy()
+		current.Data["key"] = "different"
+		current.ResourceVersion = "99999"
+
+		expectedBefore := expected.DeepCopy()
+		currentBefore := current.DeepCopy()
+
+		_, _, err := IsLocalDiff(expected, current)
+		require.NoError(t, err)
+
+		assert.Equal(t, expectedBefore, expected)
+		assert.Equal(t, currentBefore, current)
+	})
+
+	t.Run("unstructured inputs are not mutated", func(t *testing.T) {
+		expected := &unstructured.Unstructured{Object: map[string]interface{}{
+			"apiVersion": "v1",
+			"kind":       "ConfigMap",
+			"metadata": map[string]interface{}{
+				"name":            "test",
+				"namespace":       "default",
+				"resourceVersion": "12345",
+			},
+			"data": map[string]interface{}{"key": "value"},
+		}}
+		current := expected.DeepCopy()
+
+		expectedBefore := expected.DeepCopy()
+		currentBefore := current.DeepCopy()
+
+		changed, _, err := IsLocalDiff(expected, current)
+		require.NoError(t, err)
+		assert.False(t, changed)
+
+		assert.Equal(t, expectedBefore, expected)
+		assert.Equal(t, currentBefore, current)
+	})
+
+	t.Run("expected conversion error", func(t *testing.T) {
+		changed, human, err := IsLocalDiff(&localDiffBadObject{}, newLocalDiffConfigMap())
+		require.Error(t, err)
+		assert.False(t, changed)
+		assert.Empty(t, human)
+	})
+
+	t.Run("current conversion error", func(t *testing.T) {
+		changed, human, err := IsLocalDiff(newLocalDiffConfigMap(), &localDiffBadObject{})
+		require.Error(t, err)
+		assert.False(t, changed)
+		assert.Empty(t, human)
+	})
 }

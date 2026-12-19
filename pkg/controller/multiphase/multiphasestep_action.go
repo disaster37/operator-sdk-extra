@@ -68,19 +68,42 @@ type MultiPhaseStepReconcilerActionWithDiff[k8sObject object.MultiPhaseObject, k
 	OnDiff(ctx context.Context, o k8sObject, data map[string]any, diff MultiPhaseDiff[k8sStepObject], logger *logrus.Entry) (res reconcile.Result, err error)
 }
 
+// MultiPhaseStepReconcilerActionOption configures optional behavior of
+// DefaultMultiPhaseStepReconcilerAction. It is not generic, so the options can be
+// used without repeating the reconciled object types at every call site.
+type MultiPhaseStepReconcilerActionOption func(*ClassifyObjectsOptions)
+
+// WithDriftChecker enables the local drift pre-filter (with periodic forced dry-runs)
+// for diff computation when the action uses SSA dry-run classification.
+func WithDriftChecker(d DriftChecker) MultiPhaseStepReconcilerActionOption {
+	return func(opts *ClassifyObjectsOptions) {
+		opts.DriftChecker = d
+	}
+}
+
+// WithDiffMetrics registers metrics callbacks for dry-run skips vs real dry-runs
+// during diff computation.
+func WithDiffMetrics(m DiffMetrics) MultiPhaseStepReconcilerActionOption {
+	return func(opts *ClassifyObjectsOptions) {
+		opts.Metrics = m
+	}
+}
+
 // DefaultMultiPhaseStepReconcilerAction is the default implementation of MultiPhaseStepReconcilerAction
 // (simple variant, always-apply classification).
 type DefaultMultiPhaseStepReconcilerAction[k8sObject object.MultiPhaseObject, k8sStepObject client.Object] struct {
 	controller.ReconcilerAction
 	phaseName    shared.PhaseName
 	fieldManager string
+	classifyOpts ClassifyObjectsOptions
 }
 
 // NewMultiPhaseStepReconcilerAction creates a new step reconciler action using Server-Side Apply.
 // The fieldManager parameter identifies this controller as the owner of the fields it manages.
 // This is the simple variant: Diff always uses always-apply classification and no OnDiff hook is available.
-func NewMultiPhaseStepReconcilerAction[k8sObject object.MultiPhaseObject, k8sStepObject client.Object](client client.Client, phaseName shared.PhaseName, conditionName shared.ConditionName, recorder record.EventRecorder, fieldManager string) (multiPhaseStepReconciler MultiPhaseStepReconcilerAction[k8sObject, k8sStepObject]) {
-	return &DefaultMultiPhaseStepReconcilerAction[k8sObject, k8sStepObject]{
+// The options only apply to the SSA dry-run classification, so they are inert on this variant.
+func NewMultiPhaseStepReconcilerAction[k8sObject object.MultiPhaseObject, k8sStepObject client.Object](client client.Client, phaseName shared.PhaseName, conditionName shared.ConditionName, recorder record.EventRecorder, fieldManager string, opts ...MultiPhaseStepReconcilerActionOption) (multiPhaseStepReconciler MultiPhaseStepReconcilerAction[k8sObject, k8sStepObject]) {
+	h := &DefaultMultiPhaseStepReconcilerAction[k8sObject, k8sStepObject]{
 		ReconcilerAction: controller.NewReconcilerAction(
 			client,
 			recorder,
@@ -89,6 +112,10 @@ func NewMultiPhaseStepReconcilerAction[k8sObject object.MultiPhaseObject, k8sSte
 		phaseName:    phaseName,
 		fieldManager: fieldManager,
 	}
+	for _, opt := range opts {
+		opt(&h.classifyOpts)
+	}
+	return h
 }
 
 // DefaultMultiPhaseStepReconcilerActionWithDiff is the default implementation of MultiPhaseStepReconcilerActionWithDiff.
@@ -101,7 +128,8 @@ type DefaultMultiPhaseStepReconcilerActionWithDiff[k8sObject object.MultiPhaseOb
 // NewMultiPhaseStepReconcilerActionWithDiff creates a new step reconciler action using Server-Side Apply.
 // The fieldManager parameter identifies this controller as the owner of the fields it manages.
 // This is the diff variant: Diff always uses SSA dry-run classification and OnDiff defaults to a safe no-op.
-func NewMultiPhaseStepReconcilerActionWithDiff[k8sObject object.MultiPhaseObject, k8sStepObject client.Object](client client.Client, phaseName shared.PhaseName, conditionName shared.ConditionName, recorder record.EventRecorder, fieldManager string) (multiPhaseStepReconciler MultiPhaseStepReconcilerActionWithDiff[k8sObject, k8sStepObject]) {
+// Use WithDriftChecker and WithDiffMetrics to enable the local drift pre-filter and its observability.
+func NewMultiPhaseStepReconcilerActionWithDiff[k8sObject object.MultiPhaseObject, k8sStepObject client.Object](client client.Client, phaseName shared.PhaseName, conditionName shared.ConditionName, recorder record.EventRecorder, fieldManager string, opts ...MultiPhaseStepReconcilerActionOption) (multiPhaseStepReconciler MultiPhaseStepReconcilerActionWithDiff[k8sObject, k8sStepObject]) {
 	return &DefaultMultiPhaseStepReconcilerActionWithDiff[k8sObject, k8sStepObject]{
 		DefaultMultiPhaseStepReconcilerAction: NewMultiPhaseStepReconcilerAction[k8sObject, k8sStepObject](
 			client,
@@ -109,6 +137,7 @@ func NewMultiPhaseStepReconcilerActionWithDiff[k8sObject object.MultiPhaseObject
 			conditionName,
 			recorder,
 			fieldManager,
+			opts...,
 		).(*DefaultMultiPhaseStepReconcilerAction[k8sObject, k8sStepObject]),
 	}
 }
@@ -211,7 +240,7 @@ func (h *DefaultMultiPhaseStepReconcilerAction[k8sObject, k8sStepObject]) Diff(c
 func (h *DefaultMultiPhaseStepReconcilerAction[k8sObject, k8sStepObject]) classifyDiff(ctx context.Context, read MultiPhaseRead[k8sStepObject], logger *logrus.Entry, dryRun bool) (diff MultiPhaseDiff[k8sStepObject], res reconcile.Result, err error) {
 	diff = NewMultiPhaseDiff[k8sStepObject]()
 
-	creates, updates, deletes, diffStrs, err := ClassifyObjects(ctx, h.Client(), read.GetExpectedObjects(), read.GetCurrentObjects(), h.fieldManager, dryRun)
+	creates, updates, deletes, diffStrs, err := ClassifyObjectsWithOptions(ctx, h.Client(), read.GetExpectedObjects(), read.GetCurrentObjects(), h.fieldManager, dryRun, h.classifyOpts)
 	if err != nil {
 		return diff, res, err
 	}
