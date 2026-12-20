@@ -8,22 +8,22 @@
     {
       "name": "codecov",
       "source": "github.com/disaster37/dagger-library-go/codecov@2.0.0",
-      "pin": "c9d1729b39ee7551452b011e8b60972a0dfcbe8f"
+      "pin": "98e1f485801e91e802da616dc0211ef3419e3794"
     },
     {
       "name": "git-module",
       "source": "github.com/disaster37/dagger-library-go/git-module@2.0.0",
-      "pin": "c9d1729b39ee7551452b011e8b60972a0dfcbe8f"
+      "pin": "98e1f485801e91e802da616dc0211ef3419e3794"
     },
     {
       "name": "golang",
       "source": "github.com/disaster37/dagger-library-go/golang@2.0.0",
-      "pin": "c9d1729b39ee7551452b011e8b60972a0dfcbe8f"
+      "pin": "98e1f485801e91e802da616dc0211ef3419e3794"
     },
     {
       "name": "operator-sdk",
       "source": "github.com/disaster37/dagger-library-go/operator-sdk@2.0.0",
-      "pin": "c9d1729b39ee7551452b011e8b60972a0dfcbe8f"
+      "pin": "98e1f485801e91e802da616dc0211ef3419e3794"
     }
   ],
   "source": "ci/dagger"
