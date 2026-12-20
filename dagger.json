@@ -1,6 +1,6 @@
 {
   "name": "operator-sdk-extra",
-  "engineVersion": "v0.21.8",
+  "engineVersion": "v0.21.12",
   "sdk": {
     "source": "go"
   },
