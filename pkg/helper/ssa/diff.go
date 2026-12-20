@@ -66,15 +66,57 @@ func Normalize(u *unstructured.Unstructured) {
 
 // IsObjectDiff compares current and predicted objects after normalization.
 // The predicted parameter should come from DryRunApply.
+// It never mutates the current object: the raw map is deep-copied first,
+// because the converter returns the underlying map for
+// *unstructured.Unstructured inputs.
 func IsObjectDiff(current client.Object, predicted *unstructured.Unstructured) (changed bool, human string, err error) {
 	cu, err := runtime.DefaultUnstructuredConverter.ToUnstructured(current)
 	if err != nil {
 		return false, "", err
 	}
+	// The converter returns the underlying map for *unstructured.Unstructured
+	// inputs, so copy before normalizing to keep the caller's object untouched.
+	cu = runtime.DeepCopyJSON(cu)
 	normalizeMap(cu)
 	normalizeMap(predicted.Object)
 
 	diff := cmp.Diff(cu, predicted.Object)
+	if diff == "" {
+		return false, "", nil
+	}
+	return true, diff, nil
+}
+
+// IsLocalDiff compares expected and current objects locally (no API call) after
+// normalization. Unlike IsObjectDiff it also strips apiVersion/kind, so expected
+// objects built with an explicit TypeMeta compare equal to current objects fetched
+// from the API (whose TypeMeta may be empty). It never mutates its inputs.
+//
+// It is meant as a cheap pre-filter in front of an SSA dry-run: when it reports no
+// change, a dry-run PATCH would also report no change, except when a mutating
+// admission webhook or server-side defaulting alters the object server-side. Callers
+// that need to catch that residual drift must force a real dry-run periodically.
+func IsLocalDiff(expected, current client.Object) (changed bool, human string, err error) {
+	eu, err := runtime.DefaultUnstructuredConverter.ToUnstructured(expected)
+	if err != nil {
+		return false, "", err
+	}
+	cu, err := runtime.DefaultUnstructuredConverter.ToUnstructured(current)
+	if err != nil {
+		return false, "", err
+	}
+	// The converter returns the underlying map for *unstructured.Unstructured
+	// inputs, so copy before normalizing to keep the inputs untouched.
+	eu = runtime.DeepCopyJSON(eu)
+	cu = runtime.DeepCopyJSON(cu)
+	normalizeMap(eu)
+	normalizeMap(cu)
+	delete(eu, "apiVersion")
+	delete(eu, "kind")
+	delete(cu, "apiVersion")
+	delete(cu, "kind")
+
+	diff := cmp.Diff(eu, cu)
 	if diff == "" {
 		return false, "", nil
 	}

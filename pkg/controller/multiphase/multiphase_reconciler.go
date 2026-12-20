@@ -23,14 +23,71 @@ type MultiPhaseReconciler[k8sObject object.MultiPhaseObject] interface {
 	Reconcile(ctx context.Context, req reconcile.Request, o k8sObject, data map[string]interface{}, reconcilerAction MultiPhaseReconcilerAction[k8sObject], reconcilersStepAction ...MultiPhaseStepReconcilerAction[k8sObject, client.Object]) (res reconcile.Result, err error)
 }
 
+const (
+	// DefaultReconcileDelay is the default delay slept at the start of every Reconcile.
+	// It is disabled (0) by default: operators that need the historical delay to let
+	// the status propagate throughout etcd must opt in explicitly with
+	// WithReconcileDelay(1 * time.Second).
+	DefaultReconcileDelay = 0 * time.Second
+
+	// DefaultStepDelay is the default delay slept between two step reconciler
+	// executions. It is disabled (0) by default: operators that need the historical
+	// delay must opt in explicitly with WithStepDelay(1 * time.Millisecond).
+	DefaultStepDelay = 0 * time.Millisecond
+)
+
+// MultiPhaseReconcilerOption configures optional behavior of DefaultMultiPhaseReconciler.
+// It is not generic, so WithReconcileDelay / WithStepDelay can be used without
+// repeating the reconciled object type at every call site.
+type MultiPhaseReconcilerOption func(*multiPhaseReconcilerConfig)
+
+type multiPhaseReconcilerConfig struct {
+	reconcileDelay time.Duration
+	stepDelay      time.Duration
+}
+
+// WithReconcileDelay sets the delay slept at the start of every Reconcile call.
+// The sleep is disabled by default; set it to 1 * time.Second to reproduce the
+// historical behavior. Negative values are clamped to 0.
+func WithReconcileDelay(d time.Duration) MultiPhaseReconcilerOption {
+	return func(cfg *multiPhaseReconcilerConfig) {
+		if d < 0 {
+			d = 0
+		}
+		cfg.reconcileDelay = d
+	}
+}
+
+// WithStepDelay sets the delay slept between each step reconciler execution.
+// The sleep is disabled by default; set it to 1 * time.Millisecond to reproduce
+// the historical behavior. Negative values are clamped to 0.
+func WithStepDelay(d time.Duration) MultiPhaseReconcilerOption {
+	return func(cfg *multiPhaseReconcilerConfig) {
+		if d < 0 {
+			d = 0
+		}
+		cfg.stepDelay = d
+	}
+}
+
 // DefaultMultiPhaseReconciler is the default multi phase reconsiler you can used when  you should to create multiple k8s resources
 type DefaultMultiPhaseReconciler[k8sObject object.MultiPhaseObject] struct {
 	controller.Reconciler
 	reconcilerStep MultiPhaseStepReconciler[k8sObject, client.Object]
+	reconcileDelay time.Duration
+	stepDelay      time.Duration
 }
 
 // NewMultiPhaseReconciler is the default implementation of MultiPhaseReconciler
-func NewMultiPhaseReconciler[k8sObject object.MultiPhaseObject](c client.Client, name string, finalizer shared.FinalizerName, logger *logrus.Entry, recorder record.EventRecorder) (multiPhaseReconciler MultiPhaseReconciler[k8sObject]) {
+func NewMultiPhaseReconciler[k8sObject object.MultiPhaseObject](c client.Client, name string, finalizer shared.FinalizerName, logger *logrus.Entry, recorder record.EventRecorder, opts ...MultiPhaseReconcilerOption) (multiPhaseReconciler MultiPhaseReconciler[k8sObject]) {
+	cfg := multiPhaseReconcilerConfig{
+		reconcileDelay: DefaultReconcileDelay,
+		stepDelay:      DefaultStepDelay,
+	}
+	for _, opt := range opts {
+		opt(&cfg)
+	}
+
 	return &DefaultMultiPhaseReconciler[k8sObject]{
 		Reconciler: controller.NewReconciler(
 			c,
@@ -41,6 +98,8 @@ func NewMultiPhaseReconciler[k8sObject object.MultiPhaseObject](c client.Client,
 			}),
 		),
 		reconcilerStep: NewMultiPhaseStepReconciler[k8sObject, client.Object](c, logger, recorder),
+		reconcileDelay: cfg.reconcileDelay,
+		stepDelay:      cfg.stepDelay,
 	}
 }
 
@@ -53,8 +112,11 @@ func (h *DefaultMultiPhaseReconciler[k8sObject]) Reconcile(ctx context.Context, 
 	logger.Infof("Starting reconcile loop")
 	defer logger.Info("Finish reconcile loop")
 
-	// Wait few second to be sure status is propaged througout ETCD
-	time.Sleep(time.Second * 1)
+	// Wait to be sure the status is propagated throughout ETCD (configurable, disabled by default)
+	if h.reconcileDelay > 0 {
+		logger.Debugf("Wait %s to be sure status is propagated throughout ETCD", h.reconcileDelay)
+		time.Sleep(h.reconcileDelay)
+	}
 
 	// Get current resource
 	found, err := controller.GetObjectFromReconciler(ctx, h.Client(), req, o, logger)
@@ -150,7 +212,9 @@ func (h *DefaultMultiPhaseReconciler[k8sObject]) Reconcile(ctx context.Context, 
 			return res, nil
 		}
 
-		time.Sleep(time.Millisecond * 1)
+		if h.stepDelay > 0 {
+			time.Sleep(h.stepDelay)
+		}
 	}
 
 	res, err = reconcilerAction.OnSuccess(ctx, o, data, logger)

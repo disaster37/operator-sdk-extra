@@ -1,6 +1,6 @@
 {
   "name": "operator-sdk-extra",
-  "engineVersion": "v0.21.8",
+  "engineVersion": "v0.21.12",
   "sdk": {
     "source": "go"
   },
@@ -8,22 +8,22 @@
     {
       "name": "codecov",
       "source": "github.com/disaster37/dagger-library-go/codecov@2.0.0",
-      "pin": "98e1f485801e91e802da616dc0211ef3419e3794"
+      "pin": "b70c6df569fab75c596ecefb3600ea5c5a64c1c7"
     },
     {
       "name": "git-module",
       "source": "github.com/disaster37/dagger-library-go/git-module@2.0.0",
-      "pin": "98e1f485801e91e802da616dc0211ef3419e3794"
+      "pin": "b70c6df569fab75c596ecefb3600ea5c5a64c1c7"
     },
     {
       "name": "golang",
       "source": "github.com/disaster37/dagger-library-go/golang@2.0.0",
-      "pin": "98e1f485801e91e802da616dc0211ef3419e3794"
+      "pin": "b70c6df569fab75c596ecefb3600ea5c5a64c1c7"
     },
     {
       "name": "operator-sdk",
       "source": "github.com/disaster37/dagger-library-go/operator-sdk@2.0.0",
-      "pin": "98e1f485801e91e802da616dc0211ef3419e3794"
+      "pin": "b70c6df569fab75c596ecefb3600ea5c5a64c1c7"
     }
   ],
   "source": "ci/dagger"
