@@ -36,8 +36,9 @@ type SentinelReconcilerAction interface {
 	// It only call if diff.NeedUpdated is true
 	Update(ctx context.Context, o client.Object, data map[string]any, objects []client.Object, logger *logrus.Entry) (res ctrl.Result, err error)
 
-	// Delete permit to delete resource on provider
-	// It only call if you have specified finalizer name when you create reconciler and if resource as marked to be deleted
+	// Delete removes orphans during normal reconciliation. With a parent
+	// finalizer, it also receives one current child per call during cleanup.
+	// Implementations must tolerate retries after partial success.
 	Delete(ctx context.Context, o client.Object, data map[string]any, objects []client.Object, logger *logrus.Entry) (err error)
 
 	// OnError is call when error is throwing

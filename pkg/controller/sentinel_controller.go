@@ -7,6 +7,7 @@ import (
 	"time"
 
 	"emperror.dev/errors"
+	"github.com/disaster37/operator-sdk-extra/pkg/apis/shared"
 	"github.com/google/go-cmp/cmp"
 	"github.com/mitchellh/copystructure"
 	"github.com/sirupsen/logrus"
@@ -14,6 +15,7 @@ import (
 	"k8s.io/client-go/tools/record"
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/client"
+	"sigs.k8s.io/controller-runtime/pkg/controller/controllerutil"
 )
 
 // SentinelReconciler must be used when you look resource that your operator is not the owner like ingress, secret, configMap, etc.
@@ -30,24 +32,51 @@ type BasicSentinelReconciler struct {
 	BasicReconciler
 }
 
-// NewBasicSentinelReconciler permit to instanciate new basic sentinel resonciler
-func NewBasicSentinelReconciler(client client.Client, name string, logger *logrus.Entry, recorder record.EventRecorder) (sentinelReconciler SentinelReconciler) {
-
-	return &BasicSentinelReconciler{
-		BasicReconciler: NewBasicReconciler(
-			client,
-			recorder,
-			"",
-			logger.WithFields(logrus.Fields{
-				"reconciler": name,
-			}),
-		),
-	}
+// NewBasicSentinelReconciler reconciles children without managing a parent finalizer.
+func NewBasicSentinelReconciler(client client.Client, name string, logger *logrus.Entry, recorder record.EventRecorder) SentinelReconciler {
+	return NewBasicSentinelReconcilerWithFinalizer(client, name, "", nil, logger, recorder)
 }
 
-// No need to add finalizer and manage delete
-// All sub resources must be children of main parent. So the clean is handled by kubelet in lazy effort
-func (h *BasicSentinelReconciler) Reconcile(ctx context.Context, req ctrl.Request, o client.Object, data map[string]interface{}, reconcilerAction SentinelReconcilerAction) (res ctrl.Result, err error) {
+// Keep the selector out of the exported BasicSentinelReconciler struct so
+// existing struct literals and the original constructor remain compatible.
+type finalizingSentinelReconciler struct {
+	*BasicSentinelReconciler
+	matches func(client.Object) bool
+}
+
+// NewBasicSentinelReconcilerWithFinalizer registers a finalizer on parents
+// selected by matches, for example by a template annotation. The selector
+// only controls registration. Deletion still runs if the marker is removed.
+// An empty finalizer disables the hook. A non-empty finalizer with a nil
+// selector panics, to avoid claiming all resources watched by the controller.
+func NewBasicSentinelReconcilerWithFinalizer(
+	c client.Client, name string, finalizer shared.FinalizerName, matches func(client.Object) bool,
+	logger *logrus.Entry, recorder record.EventRecorder,
+) SentinelReconciler {
+	r := &BasicSentinelReconciler{
+		BasicReconciler: NewBasicReconciler(c, recorder, finalizer, logger.WithField("reconciler", name)),
+	}
+	if finalizer == "" {
+		return r
+	}
+	if matches == nil {
+		panic("a sentinel finalizer requires a parent selector")
+	}
+	return &finalizingSentinelReconciler{BasicSentinelReconciler: r, matches: matches}
+}
+
+func (h *finalizingSentinelReconciler) Reconcile(ctx context.Context, req ctrl.Request, o client.Object, data map[string]any, action SentinelReconcilerAction) (ctrl.Result, error) {
+	return h.reconcile(ctx, req, o, data, action, h.matches)
+}
+
+func (h *BasicSentinelReconciler) Reconcile(ctx context.Context, req ctrl.Request, o client.Object, data map[string]any, action SentinelReconcilerAction) (ctrl.Result, error) {
+	return h.reconcile(ctx, req, o, data, action, nil)
+}
+
+func (h *BasicSentinelReconciler) reconcile(
+	ctx context.Context, req ctrl.Request, o client.Object, data map[string]any,
+	reconcilerAction SentinelReconcilerAction, matches func(client.Object) bool,
+) (res ctrl.Result, err error) {
 
 	var (
 		read SentinelRead
@@ -75,8 +104,17 @@ func (h *BasicSentinelReconciler) Reconcile(ctx context.Context, req ctrl.Reques
 	}
 	logger.Debug("Get object successfully")
 
-	// Handle status update if exist
-	if getObjectStatus(o) != nil {
+	// Keep the fetched version for the final update. Actions can mutate o.
+	var deletingParent client.Object
+	if matches != nil && !o.GetDeletionTimestamp().IsZero() {
+		if !controllerutil.ContainsFinalizer(o, h.finalizer.String()) {
+			return res, nil
+		}
+		deletingParent = o.DeepCopyObject().(client.Object)
+	}
+
+	// Removing the last finalizer may delete the parent immediately.
+	if deletingParent == nil && getObjectStatus(o) != nil {
 		currentStatus, err := copystructure.Copy(getObjectStatus(o))
 		if err != nil {
 			logger.Errorf("Error when get object status: %s", err.Error())
@@ -93,10 +131,24 @@ func (h *BasicSentinelReconciler) Reconcile(ctx context.Context, req ctrl.Reques
 		}()
 	}
 
-	// Ignore if needed by annotation
-	if o.GetAnnotations()[fmt.Sprintf("%s/ignoreReconcile", BaseAnnotation)] == "true" {
+	// A paused reconciler must still release an owned finalizer.
+	if deletingParent == nil && o.GetAnnotations()[fmt.Sprintf("%s/ignoreReconcile", BaseAnnotation)] == "true" {
 		logger.Info("Found annotation on ressource to ignore reconcile")
 		return res, nil
+	}
+
+	// Persist ownership before creating any children, then read a fresh parent.
+	if matches != nil && deletingParent == nil &&
+		!controllerutil.ContainsFinalizer(o, h.finalizer.String()) && matches(o) {
+		parent := o.DeepCopyObject().(client.Object)
+		controllerutil.AddFinalizer(parent, h.finalizer.String())
+		if err = h.Client().Update(ctx, parent); err != nil {
+			if k8serrors.IsNotFound(err) {
+				return res, nil
+			}
+			return reconcilerAction.OnError(ctx, o, data, errors.Wrap(err, ErrWhenAddFinalizer.Error()), logger)
+		}
+		return ctrl.Result{Requeue: true}, nil
 	}
 
 	// Configure to optional get driver client (call meta)
@@ -119,6 +171,21 @@ func (h *BasicSentinelReconciler) Reconcile(ctx context.Context, req ctrl.Reques
 	logger.Debug("Call 'read' from reconciler successfully")
 	if res != (ctrl.Result{}) {
 		return res, nil
+	}
+
+	if deletingParent != nil {
+		if read == nil {
+			err = errors.Wrap(ErrWhenCallReadFromReconciler, "missing sentinel state during deletion")
+			return reconcilerAction.OnError(ctx, o, data, err, logger)
+		}
+		if err = deleteSentinelChildren(ctx, o, read, data, reconcilerAction, logger); err != nil {
+			return reconcilerAction.OnError(ctx, o, data, errors.Wrap(err, ErrWhenCallDeleteFromReconciler.Error()), logger)
+		}
+		controllerutil.RemoveFinalizer(deletingParent, h.finalizer.String())
+		if err = h.Client().Update(ctx, deletingParent); err != nil && !k8serrors.IsNotFound(err) {
+			return reconcilerAction.OnError(ctx, o, data, errors.Wrap(err, ErrWhenDeleteFinalizer.Error()), logger)
+		}
+		return ctrl.Result{}, nil
 	}
 
 	// Check if diff exist
@@ -176,4 +243,22 @@ func (h *BasicSentinelReconciler) Reconcile(ctx context.Context, req ctrl.Reques
 	logger.Debug("Call 'onSuccess' from reconciler")
 
 	return res, nil
+}
+
+func deleteSentinelChildren(
+	ctx context.Context, o client.Object, read SentinelRead, data map[string]any,
+	action SentinelReconcilerAction, logger *logrus.Entry,
+) error {
+	// Delete may stop on the first missing object. Isolate each deletion so a
+	// stale Read cannot cause the remaining children to be skipped.
+	for _, objects := range read.GetAllCurrentObjects() {
+		for _, object := range objects {
+			err := action.Delete(ctx, o, data, []client.Object{object}, logger)
+			if err != nil && !k8serrors.IsNotFound(err) {
+				return err
+			}
+		}
+	}
+
+	return nil
 }
